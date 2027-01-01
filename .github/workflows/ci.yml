@@ -56,6 +56,11 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
+      - name: Stop during startup
+        run: |
+          make
+          sh tests/stop-during-startup.sh ./wsdd2
+          make clean
       - name: Build with sanitizers
         run: |
           make CFLAGS="-g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer" \
