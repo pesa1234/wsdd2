@@ -507,6 +507,8 @@ static void close_ep(struct endpoint *ep)
 
 static jmp_buf sigenv;
 volatile sig_atomic_t restart;
+/* Separate from restart, so that a restart request never replaces a stop. */
+static volatile sig_atomic_t stopping;
 
 void restart_service(void)
 {
@@ -591,7 +593,7 @@ static void sighandler(int sig)
 		restart = 1;
 		break;
 	default:
-		restart = 2;
+		stopping = 1;
 	}
 }
 
@@ -1065,6 +1067,12 @@ again:
 
 	if (!badep) {
 		int n = 0;
+		sigset_t blocked, unblocked;
+
+		sigemptyset(&blocked);
+		sigaddset(&blocked, SIGINT);
+		sigaddset(&blocked, SIGHUP);
+		sigaddset(&blocked, SIGTERM);
 
 		if (setjmp(sigenv))
 			goto end;
@@ -1072,9 +1080,29 @@ again:
 		do {
 			fd_set rfds = fds;
 			struct timeval timeout;
-			struct timeval *timeoutp =
-				wsd_tcp_prepare(&rfds, &nfds, &timeout) ? &timeout : NULL;
-			n = select(nfds + 1, &rfds, NULL, NULL, timeoutp);
+			struct timespec ts, *tsp = NULL;
+
+			if (wsd_tcp_prepare(&rfds, &nfds, &timeout)) {
+				ts.tv_sec = timeout.tv_sec;
+				ts.tv_nsec = timeout.tv_usec * 1000;
+				tsp = &ts;
+			}
+
+			/*
+			 * Keep the signals blocked from this check until pselect()
+			 * waits, so that one arriving in between is not missed.
+			 */
+			if (sigprocmask(SIG_BLOCK, &blocked, &unblocked))
+				err(EXIT_FAILURE, "cannot block signals");
+			bool wait = !restart && !stopping;
+			if (wait)
+				n = pselect(nfds + 1, &rfds, NULL, NULL, tsp, &unblocked);
+			if (sigprocmask(SIG_SETMASK, &unblocked, NULL))
+				err(EXIT_FAILURE, "cannot unblock signals");
+			if (!wait) {
+				n = 0;
+				break;
+			}
 			DEBUG(4, W, "select: n=%d", n);
 			if (n >= 0)
 				wsd_tcp_dispatch(&rfds, &n);
@@ -1092,7 +1120,7 @@ again:
 					}
 				}
 			}
-		} while (n >= 0 && !restart);
+		} while (n >= 0 && !restart && !stopping);
 
 		if (n < 0 && errno != EINTR) {
 			LOG(LOG_WARNING, "%s: select: %s", __func__, strerror(errno));
@@ -1126,7 +1154,7 @@ end:
 		err(EXIT_FAILURE, "%s: %s", badservice, badbad);
 	}
 
-	if (restart == 1) {
+	if (restart && !stopping) {
 		restart = 0;
 		goto again;
 	}
